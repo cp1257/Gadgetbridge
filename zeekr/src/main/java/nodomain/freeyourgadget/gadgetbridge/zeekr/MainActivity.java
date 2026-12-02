@@ -10,10 +10,13 @@ import android.os.Handler;
 import android.os.Looper;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Button;
+import android.widget.Toast;
 
 /** The only entry point: no Gadgetbridge startup, permission overview or wearable features. */
 public class MainActivity extends Activity {
     private static final int REQUEST_SCAN = 1;
+    private static final int EXPORT_LOG = 2;
     private TextView status;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresh = new Runnable() {
@@ -55,6 +58,15 @@ public class MainActivity extends Activity {
         description.setText("Обнаружение выполняется автоматически. "
                 + "При обнаружении Zeekr862 отправляется ZEEKR_NEAR для MacroDroid.");
         layout.addView(description);
+        Button export = new Button(this);
+        export.setText("Экспорт диагностического журнала");
+        export.setOnClickListener(v -> {
+            DiagnosticLog.state(this, "User requested journal export");
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TITLE, "zeekr-ble-diagnostics.txt"), EXPORT_LOG);
+        });
+        layout.addView(export);
         setContentView(layout);
         if (!hasScanPermissions(this)) {
             // Only the permissions required by the automatic BLE service.
@@ -64,8 +76,32 @@ public class MainActivity extends Activity {
 
     private void ensureScanService() {
         if (hasScanPermissions(this)) {
-            startForegroundService(new Intent(this, BLEScanService.class));
+            try {
+                startForegroundService(new Intent(this, BLEScanService.class));
+            } catch (IllegalStateException | SecurityException e) {
+                DiagnosticLog.write(this, "Activity unable to start foreground service", e);
+            }
         }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != EXPORT_LOG || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Context context = getApplicationContext();
+        android.net.Uri uri = data.getData();
+        new Thread(() -> {
+            boolean success = false;
+            try (java.io.OutputStream output = context.getContentResolver().openOutputStream(uri, "wt")) {
+                DiagnosticLog.export(context, output);
+                success = true;
+            } catch (java.io.IOException | RuntimeException e) {
+                DiagnosticLog.write(context, "Journal export failed", e);
+            }
+            final boolean saved = success;
+            runOnUiThread(() -> Toast.makeText(context,
+                    saved ? "Журнал сохранён" : "Не удалось сохранить журнал", Toast.LENGTH_LONG).show());
+        }, "zeekr-log-export").start();
     }
 
     @Override

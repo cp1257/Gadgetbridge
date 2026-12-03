@@ -48,8 +48,8 @@ public class ScanResultReceiver extends BroadcastReceiver {
                         .putExtra(BLEScanService.EXTRA_DEVICE_ADDRESS, address)
                         .putExtra(BLEScanService.EXTRA_RSSI, result.getRssi()));
                 DiagnosticLog.write(context, "BLE packet: Zeekr found: " + address + " RSSI=" + result.getRssi()
-                        + " timestampNanos=" + result.getTimestampNanos() + " ZEEKR_NEAR broadcast sent");
-                BLEScanService.scanDelivery(0);
+                        + " timestampNanos=" + result.getTimestampNanos() + " ZEEKR_NEAR broadcast sent"
+                        + BLEScanService.scanPacketDelivered(result.getTimestampNanos()));
             }
         } catch (RuntimeException e) {
             DiagnosticLog.write(context, "Unable to process scan PendingIntent", e);

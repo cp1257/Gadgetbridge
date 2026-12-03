@@ -1,7 +1,33 @@
 # Zeekr BLE stability audit — 2026-12-02
 
+## Follow-up — 2026-12-03, Zeekr BLE 1.6
+
+The supplied OnePlus 15 trace (CPH2745_17.0.1.201(EX01), SDK 37) shows roughly 7 min 52 s
+between Zeekr packets across 13:59:34–14:07:25 Moscow time. At 14:07:24 the service still
+reported an active registration in the same process, with Bluetooth on, battery exemption
+enabled, and both Doze and power saver false. Packet delivery resumed around the screen-on
+event. A fresh registration after Bluetooth OFF/ON delivered a packet with the screen
+still off. The trace lacks an independent record of the car's advertisements throughout
+the gap and the scanner's actual radio mode.
+
+AOSP ScanManager can downgrade long-running filtered scans in `regularScanTimeout`. It
+also has separate screen-off scan settings. The Bluetooth stack's timeout is configurable,
+and the app log cannot show whether this policy triggered on the supplied ColorOS build.
+Four minutes is an experimental registration interval chosen for this test.
+[AOSP ScanManager](https://android.googlesource.com/platform/packages/modules/Bluetooth/+/refs/heads/main/android/app/src/com/android/bluetooth/le_scan/ScanManager.java#1554)
+and [AOSP AdapterService](https://android.googlesource.com/platform/packages/modules/Bluetooth/+/refs/heads/main/android/app/src/com/android/bluetooth/btservice/AdapterService.java#6982).
+
+For comparison with 1.5, approach the car a second time without turning on the phone
+screen and note the exact time. Export after the trial. Compare `previousAgeMs`,
+`overdueMs`, `gapMs`, and the first marked packet with screen events and MacroDroid's log.
+`gapMs` measures elapsed time between the app's stop request and acceptance of the new
+registration. The controller's actual time off the air is unavailable through these APIs.
+If the attempt fails, the log records the attempt duration and the gap through error
+recovery separately. Repeating the test on the affected OnePlus is necessary to evaluate
+the change.
+
 Scope: standalone `:zeekr`, baseline commit `698cd8c` (1.4), corrected build 1.5.
-No phone/vehicle trace was provided. The findings below distinguish observed code defects
+No phone/vehicle trace was available for the original 1.5 audit below. The findings distinguish observed code defects
 from hypotheses about the reported ColorOS behavior.
 
 ## Findings and corrections

@@ -75,9 +75,13 @@ saver. It uses its own stable callback and does not replace the main scan. The f
 check sends BLE_SCANNER_ALIVE with address/RSSI/optional name. Foreign devices are not persisted
 or displayed. Screen-off cancels a diagnostic, never the main filtered registration.
 
-Silence is no longer treated as proof of a stuck scanner: an absent car, an empty environment,
-screen-off suppression and deep sleep can all produce it. There are no timeout-driven or
-unconditional restarts. Explicit synchronous start errors and asynchronous PendingIntent errors
+Silence is not a failure signal. Since 1.6 the service experimentally refreshes the main
+registration four minutes after the last successful registration, even with no packets and
+with the screen off. The delay uses elapsedRealtime. After deep sleep, the next available
+timer, watchdog, power event, activity resume, or matching packet can trigger one overdue
+refresh. A new success starts a fresh four-minute interval. The service reserves a start
+budget slot before stopping the active scan. Planned refreshes do not send ZEEKR_NEAR or
+BLE_SCANNER_RESTART. Explicit synchronous start errors and asynchronous PendingIntent errors
 request recovery after five seconds, with a 60-second recovery cooldown and exponential backoff
 capped at five minutes. Error 6 (too frequent scanning) blocks both registrations for five minutes.
 The main and diagnostic paths share a persistent start budget: at most four registrations per
@@ -85,7 +89,7 @@ The main and diagnostic paths share a persistent start budget: at most four regi
 not a promise about any particular ColorOS firmware quota. Diagnostic errors do not tear down
 the main scan. Bluetooth OFF stops both registrations/timers; ON restores scanning automatically.
 
-Each restart sends `nodomain.freeyourgadget.gadgetbridge.BLE_SCANNER_RESTART` with:
+Error recovery sends `nodomain.freeyourgadget.gadgetbridge.BLE_SCANNER_RESTART` with:
 - `EXTRA_RESTART_REASON`: `scan_failed` for explicit error recovery.
 - `EXTRA_TIMESTAMP`: Unix timestamp in milliseconds (long).
 - `EXTRA_ERROR_CODE`: Android scan error code (int), only when available.
@@ -95,8 +99,8 @@ throughout diagnostics. No extra permissions, location, WakeLock or alarms are a
 checks can be delayed in deep sleep; a foreground service does not keep the CPU awake.
 PendingIntent improves process-independent delivery but cannot override ColorOS policies, a
 force-stop, radio/firmware failures or platform scanning limits. Real phone/vehicle testing
-remains necessary. The current build targets API 34 and runs on Android 12+; unit tests use
-Robolectric API 34, not a physical Android 16 device.
+remains necessary. The current build targets API 34 and runs on Android 12+. Unit tests use
+Robolectric API 34.
 
 Service destruction cancels every runnable, stops both scan registrations and unregisters both
 runtime receivers. Abrupt process kills may omit onDestroy; the PendingIntent is not tied to a
@@ -130,6 +134,10 @@ rotating private files, up to 512 KiB each. Exports include UTC/monotonic timest
 start/stop/task removal, previous process exit, Bluetooth events, scan registration return/error
 codes, diagnostic start/end, received Zeekr packets/current MAC/RSSI, sent broadcasts, screen,
 Doze, power saver, battery-optimization exemption, firmware build, and actual check intervals.
+Planned refresh records include the previous session age, deadline lateness, registration
+result, and elapsed time from the stop request to acceptance of the new registration.
+Each attributable packet includes its session age. The first new packet after a refresh is
+marked `firstAfterRefresh=true`, with its delivery time in the same record.
 The retention window depends on packet volume. No other devices' MAC/name data is written to
 the persistent journal. Exporting is manual; there is no upload or Internet permission.
 

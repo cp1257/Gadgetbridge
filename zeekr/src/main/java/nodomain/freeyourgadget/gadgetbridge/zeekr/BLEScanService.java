@@ -44,10 +44,12 @@ public class BLEScanService extends Service {
     private static final long CHECK_INTERVAL = 30_000;
     private static final long DIAGNOSTIC_DURATION = 5_000;
     private static final long RESTART_COOLDOWN = 60_000;
+    static final long MAIN_REFRESH_INTERVAL_MS = 240_000;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable watchdogCheck = this::checkScanner;
     private final Runnable diagnosticEnd = this::stopDiagnostic;
     private final Runnable failureRetry = this::recoverScan;
+    private final Runnable mainRefresh = this::refreshMainScanIfDue;
     private BluetoothManager bluetoothManager;
     private BluetoothLeScanner scanner;
     private boolean destroyed;
@@ -61,6 +63,11 @@ public class BLEScanService extends Service {
     private long lastCheck;
     private long lastZeekrSeen = -1;
     private long lastRecovery = -RESTART_COOLDOWN;
+    private long mainRegisteredAt;
+    private long mainStartRequestedNanos;
+    private long refreshNotBefore;
+    private long refreshGapStartedAt = -1;
+    private boolean awaitingFirstAfterRefresh;
     private int failureCount;
     private Integer lastErrorCode;
 
@@ -113,18 +120,37 @@ public class BLEScanService extends Service {
             String action = intent.getAction();
             DiagnosticLog.state(context, "Power/screen event=" + action);
             if (!diagnosticsAllowed()) stopDiagnostic();
-            // Screen-on is never a reason to stop/re-register the main scan.
+            refreshMainScanIfDue();
         }
     };
 
     static void scanDelivery(int error) {
         BLEScanService service = liveService.get();
-        if (service == null || service.destroyed) return;
-        if (error != 0) service.scanFailed(error);
-        else {
-            service.lastZeekrSeen = SystemClock.elapsedRealtime();
-            if (service.mainScanStarted) service.failureCount = 0;
+        if (service == null || service.destroyed || error == 0) return;
+        service.scanFailed(error);
+    }
+
+    static String scanPacketDelivered(long timestampNanos) {
+        BLEScanService service = liveService.get();
+        if (service == null || service.destroyed) return " sessionAgeMs=unknown";
+        long now = SystemClock.elapsedRealtime();
+        service.lastZeekrSeen = now;
+        if (!service.mainScanStarted) return " sessionAgeMs=unknown";
+        boolean current = timestampNanos >= service.mainStartRequestedNanos
+                && timestampNanos <= SystemClock.elapsedRealtimeNanos();
+        if (current) service.failureCount = 0;
+        String details = " sessionAgeMs=" + (current ? (now - service.mainRegisteredAt) : "unknown");
+        if (current) {
+            long packetAge = Math.max(0, timestampNanos / 1_000_000 - service.mainRegisteredAt);
+            details += " sessionAgeAtPacketMs=" + packetAge;
         }
+        if (current && service.awaitingFirstAfterRefresh) {
+            service.awaitingFirstAfterRefresh = false;
+            details += " firstAfterRefresh=true";
+        }
+        // A delivery can be the first callback after a long sleep. Finish the current intent first.
+        if (now >= service.nextRefreshAt()) service.scheduleMainRefresh();
+        return details;
     }
 
     @Override public void onCreate() {
@@ -185,6 +211,7 @@ public class BLEScanService extends Service {
         else {
             bluetoothOff = false;
             startZeekrScan();
+            refreshMainScanIfDue();
             scheduleCheck();
         }
         return START_STICKY;
@@ -200,9 +227,11 @@ public class BLEScanService extends Service {
         bluetoothOff = true;
         handler.removeCallbacks(watchdogCheck);
         handler.removeCallbacks(failureRetry);
+        handler.removeCallbacks(mainRefresh);
         stopDiagnostic();
         stopMainScan();
         scanner = null;
+        refreshGapStartedAt = -1;
         log("Bluetooth OFF: scans and pending recovery stopped; foreground service waiting");
         status("Ожидание включения Bluetooth");
     }
@@ -228,6 +257,7 @@ public class BLEScanService extends Service {
                 + " checkGapMs=" + (lastCheck == 0 ? -1 : now - lastCheck));
         lastCheck = now;
         scheduleCheck();
+        refreshMainScanIfDue();
         if (!mainScanStarted) {
             if (!handler.hasCallbacks(failureRetry)) scheduleRecovery(5000);
             return;
@@ -237,7 +267,7 @@ public class BLEScanService extends Service {
             return;
         }
         if (diagnosticActive || scanner == null || startsBlockedFor() > 0) return;
-        long delay = ScanStartBudget.acquire(this, now);
+        long delay = ScanStartBudget.acquire(this, SystemClock.elapsedRealtime());
         if (delay > 0) { log("Diagnostic skipped: shared start budget delayMs=" + delay); return; }
         diagnosticSawDevice = false;
         diagnosticActive = true;
@@ -256,6 +286,7 @@ public class BLEScanService extends Service {
         if (destroyed) return;
         log("Main scan failed: " + code);
         mainScanStarted = false;
+        handler.removeCallbacks(mainRefresh);
         lastErrorCode = code;
         failureCount = Math.min(failureCount + 1, 7);
         if (!MainActivity.hasScanPermissions(this)) { stopSelf(); return; }
@@ -295,14 +326,44 @@ public class BLEScanService extends Service {
         if (delay > 0) { scheduleRecovery(delay); return; }
         lastRecovery = SystemClock.elapsedRealtime();
         stopDiagnostic();
-        stopMainScan();
-        scanner = null;
         Intent event = new Intent(ACTION_SCANNER_RESTART).putExtra(EXTRA_RESTART_REASON, "scan_failed")
                 .putExtra(EXTRA_TIMESTAMP, System.currentTimeMillis());
         if (lastErrorCode != null) event.putExtra(EXTRA_ERROR_CODE, lastErrorCode.intValue());
         sendBroadcast(event);
         log("BLE_SCANNER_RESTART broadcast sent: explicit failure recovery");
         startZeekrScan();
+    }
+
+    private long nextRefreshAt() {
+        return Math.max(mainRegisteredAt + MAIN_REFRESH_INTERVAL_MS, refreshNotBefore);
+    }
+
+    private void scheduleMainRefresh() {
+        handler.removeCallbacks(mainRefresh);
+        if (!destroyed && !bluetoothOff && mainScanStarted && !handler.hasCallbacks(failureRetry)) {
+            handler.postDelayed(mainRefresh, Math.max(0, nextRefreshAt() - SystemClock.elapsedRealtime()));
+        }
+    }
+
+    private void refreshMainScanIfDue() {
+        if (destroyed || bluetoothOff || !mainScanStarted || handler.hasCallbacks(failureRetry)) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now < nextRefreshAt()) return;
+        if (!MainActivity.hasScanPermissions(this)) { stopSelf(); return; }
+        if (!bluetoothEnabled()) { waitForBluetooth(); return; }
+        long delay = startsBlockedFor();
+        if (delay == 0) delay = ScanStartBudget.acquire(this, now);
+        if (delay > 0) {
+            deferMainRefresh(delay, "start budget");
+            return;
+        }
+        registerMainScan(true);
+    }
+
+    private void deferMainRefresh(long delay, String reason) {
+        refreshNotBefore = SystemClock.elapsedRealtime() + delay;
+        log("Main scan refresh deferred: " + reason + " delayMs=" + delay);
+        scheduleMainRefresh();
     }
 
     @SuppressLint("MissingPermission")
@@ -314,30 +375,83 @@ public class BLEScanService extends Service {
         if (blocked > 0) { scheduleRecovery(blocked); return; }
         long delay = ScanStartBudget.acquire(this, SystemClock.elapsedRealtime());
         if (delay > 0) { scheduleRecovery(delay); return; }
+        registerMainScan(false);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void registerMainScan(boolean refresh) {
+        long previousRegistration = mainRegisteredAt;
+        long stopRequestedAt = -1;
+        long previousAge = -1;
+        boolean stopReturned = false;
         try {
             BluetoothAdapter adapter = bluetoothManager.getAdapter();
-            scanner = adapter.getBluetoothLeScanner();
-            if (scanner == null) { scanFailed(ScanCallback.SCAN_FAILED_INTERNAL_ERROR); return; }
+            BluetoothLeScanner newScanner = refresh ? scanner : adapter.getBluetoothLeScanner();
+            if (newScanner == null) {
+                if (refresh) deferMainRefresh(RESTART_COOLDOWN, "scanner unavailable");
+                else scanFailed(ScanCallback.SCAN_FAILED_INTERNAL_ERROR);
+                return;
+            }
+            PendingIntent delivery = ScanResultReceiver.pendingIntent(this);
+            List<ScanFilter> filters = Collections.singletonList(new ScanFilter.Builder()
+                    .setDeviceName(DEVICE_NAME).build());
+            ScanSettings settings = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                    .setReportDelay(0).setLegacy(false).build();
+            boolean offloadSupported = !refresh && adapter.isOffloadedFilteringSupported();
+            // AOSP counts continuous scan time per app. Drop our auxiliary client before the main one.
+            if (refresh) stopDiagnostic();
             // Stable PendingIntent identity also stops an orphan registration after process recreation.
-            scanner.stopScan(ScanResultReceiver.pendingIntent(this));
-            int result = scanner.startScan(Collections.singletonList(new ScanFilter.Builder()
-                            .setDeviceName(DEVICE_NAME).build()),
-                    new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                            .setReportDelay(0).setLegacy(false).build(), ScanResultReceiver.pendingIntent(this));
-            log("Main PendingIntent startScan return=" + result + " systemNameFilter=" + DEVICE_NAME
-                    + " offloadedFilteringSupported=" + adapter.isOffloadedFilteringSupported());
-            if (result != 0) { scanFailed(result); return; }
+            scanner = newScanner;
+            stopRequestedAt = SystemClock.elapsedRealtime();
+            previousAge = stopRequestedAt - previousRegistration;
+            scanner.stopScan(delivery);
+            stopReturned = true;
+            mainScanStarted = false;
+            if (refresh) refreshGapStartedAt = stopRequestedAt;
+            long startRequestedNanos = SystemClock.elapsedRealtimeNanos();
+            int result = scanner.startScan(filters, settings, delivery);
+            long returnedAt = SystemClock.elapsedRealtime();
+            if (refresh) {
+                logMainRefresh(previousAge, returnedAt - stopRequestedAt, Integer.toString(result), result == 0);
+            } else {
+                log("Main PendingIntent startScan return=" + result + " systemNameFilter=" + DEVICE_NAME
+                        + " offloadedFilteringSupported=" + offloadSupported);
+            }
+            if (result != 0) {
+                scanFailed(result);
+                return;
+            }
             mainScanStarted = true;
+            mainRegisteredAt = returnedAt;
+            mainStartRequestedNanos = startRequestedNanos;
+            refreshNotBefore = 0;
+            awaitingFirstAfterRefresh = refreshGapStartedAt >= 0;
+            if (!refresh && awaitingFirstAfterRefresh) {
+                log("Main scan resumed after a refresh failure: gapMs=" + (returnedAt - refreshGapStartedAt));
+            }
+            refreshGapStartedAt = -1;
+            scheduleMainRefresh();
             status("Сканирование Zeekr862 активно");
         } catch (RuntimeException e) {
-            DiagnosticLog.write(this, "Main PendingIntent registration exception", e);
-            scanFailed(ScanCallback.SCAN_FAILED_INTERNAL_ERROR);
+            if (refresh && stopRequestedAt >= 0) {
+                logMainRefresh(previousAge, SystemClock.elapsedRealtime() - stopRequestedAt, "exception", false);
+            }
+            DiagnosticLog.write(this, "Main PendingIntent registration exception; stopReturned=" + stopReturned, e);
+            if (refresh && !stopReturned) deferMainRefresh(RESTART_COOLDOWN, "stop not confirmed");
+            else scanFailed(ScanCallback.SCAN_FAILED_INTERNAL_ERROR);
         }
+    }
+
+    private void logMainRefresh(long previousAge, long duration, String result, boolean registered) {
+        DiagnosticLog.state(this, "Main scan refresh: reason=scheduled_4min previousAgeMs=" + previousAge
+                + " overdueMs=" + (previousAge - MAIN_REFRESH_INTERVAL_MS) + " return=" + result
+                + (registered ? " gapMs=" : " attemptMs=") + duration);
     }
 
     @SuppressLint("MissingPermission")
     private void stopMainScan() {
+        handler.removeCallbacks(mainRefresh);
         if (scanner != null) {
             try { scanner.stopScan(ScanResultReceiver.pendingIntent(this)); }
             catch (RuntimeException e) { DiagnosticLog.write(this, "Main scan stop exception", e); }
